@@ -7736,7 +7736,13 @@ function genStatusStart(root, phrases) {
 // It leaves the page alone if the top is already visible.
 function revealAnswerTop(el) {
   if (!el) return;
-  requestAnimationFrame(() => requestAnimationFrame(() => {
+  // New cards slide in; measure only once that has finished or the scroll overshoots
+  const settle = () => {
+    const anims = (el.getAnimations ? el.getAnimations({ subtree: true }) : [])
+      .filter(an => an.effect && an.effect.getComputedTiming().iterations !== Infinity);
+    return Promise.race([Promise.all(anims.map(an => an.finished.catch(() => {}))), new Promise(r => setTimeout(r, 900))]);
+  };
+  requestAnimationFrame(() => requestAnimationFrame(() => settle().then(() => {
     if (!el.isConnected) return;
     if (el.scrollHeight > el.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(el).overflowY)) el.scrollTop = 0;
     const prev = el.previousElementSibling;
@@ -7752,7 +7758,7 @@ function revealAnswerTop(el) {
     const top = anchor.getBoundingClientRect().top;
     if (top >= box.top && top < box.bottom - 60) return;
     sc.scrollBy({ top: top - box.top - 14, behavior: 'smooth' });
-  }));
+  })));
 }
 function genRevealEl(el) {
   el.classList.remove('gen-reveal');
