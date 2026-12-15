@@ -7755,8 +7755,9 @@ function revealAnswerTop(el) {
     const page = !sc || sc === document.body || sc === document.documentElement;
     if (page) sc = document.scrollingElement || document.documentElement;
     const box = page ? { top: 0, bottom: window.innerHeight } : sc.getBoundingClientRect();
-    const top = anchor.getBoundingClientRect().top;
-    if (top >= box.top && top < box.bottom - 60) return;
+    const rect = anchor.getBoundingClientRect(), top = rect.top;
+    // Leave it if its top is in view and either all of it fits or it already starts near the top
+    if (top >= box.top && top < box.bottom - 60 && (rect.bottom <= box.bottom || top - box.top < 40)) return;
     sc.scrollBy({ top: top - box.top - 14, behavior: 'smooth' });
   })));
 }
