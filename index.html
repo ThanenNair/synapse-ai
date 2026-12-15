@@ -6953,7 +6953,7 @@ const ANON_PATTERNS = [
   ['PHONE', /(?<![\w])(?:\+?60|0)1\d[\s-]?\d{3,4}[\s-]?\d{4}\b/g],
   ['EMAIL', /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g],
   // Malaysian names: capitalised words around A/L, A/P, bin or binti ("Dx s/o appendicitis" and "A/P: plan" are left alone)
-  ['PERSON', /\b[A-Z][A-Za-z'.-]+(?:\s+[A-Z][A-Za-z'.-]+){0,3}\s+(?:A\/L|a\/l|A\/P|a\/p|Bin|BIN|bin|Binti|BINTI|binti)\s+[A-Z][A-Za-z'.-]+(?:\s+[A-Z][A-Za-z'.-]+){0,3}\b/g]
+  ['PERSON', /\b[A-Z][A-Za-z'.-]+(?:[ \t]+[A-Z][A-Za-z'.-]+){0,3}[ \t]+(?:A\/L|a\/l|A\/P|a\/p|Bin|BIN|bin|Binti|BINTI|binti)[ \t]+[A-Z][A-Za-z'.-]+(?:[ \t]+[A-Z][A-Za-z'.-]+){0,3}\b/g]
 ];
 
 function anonText(text, st) {
