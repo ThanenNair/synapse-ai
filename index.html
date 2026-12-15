@@ -7585,6 +7585,7 @@ Use formal medical language. Be specific. Acknowledge limitations when informati
         sBody.innerHTML += '<div class="img-ai-disclaimer">⚠️ <b>AI image interpretation — not a validated diagnostic tool.</b> Treat this as a second opinion only. Confirm ECG/imaging findings with the responsible senior clinician or radiologist before acting on them.</div>';
       }
       genRevealEl(sBody);
+      revealAnswerTop(sCard);
     }
 
     saveCurrentSession();
@@ -7689,6 +7690,7 @@ function appendOutput(type, text, existingTime, imagingImages = []) {
     </div>`;
 
   wrap.appendChild(card);
+  if (!existingTime) revealAnswerTop(card); // not when a saved session is being reopened
 }
 
 function copyCard(btn) {
@@ -7729,6 +7731,28 @@ function genStatusStart(root, phrases) {
     setTimeout(() => { label.textContent = phrases[i]; label.style.opacity = '1'; }, 220);
   }, 3200);
   return () => clearInterval(t);
+}
+// Brings the START of a freshly generated answer into view (never its end).
+// It leaves the page alone if the top is already visible.
+function revealAnswerTop(el) {
+  if (!el) return;
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (!el.isConnected) return;
+    if (el.scrollHeight > el.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(el).overflowY)) el.scrollTop = 0;
+    const prev = el.previousElementSibling;
+    const anchor = prev && /(^|-)hdr\b|header/.test(prev.className || '') ? prev : el; // keep a title row above the answer
+    let sc = anchor.parentElement;
+    while (sc && sc !== document.body && sc !== document.documentElement) {
+      if (/auto|scroll/.test(getComputedStyle(sc).overflowY) && sc.scrollHeight > sc.clientHeight + 1) break;
+      sc = sc.parentElement;
+    }
+    const page = !sc || sc === document.body || sc === document.documentElement;
+    if (page) sc = document.scrollingElement || document.documentElement;
+    const box = page ? { top: 0, bottom: window.innerHeight } : sc.getBoundingClientRect();
+    const top = anchor.getBoundingClientRect().top;
+    if (top >= box.top && top < box.bottom - 60) return;
+    sc.scrollBy({ top: top - box.top - 14, behavior: 'smooth' });
+  }));
 }
 function genRevealEl(el) {
   el.classList.remove('gen-reveal');
@@ -8245,8 +8269,13 @@ function appendMsg(role, text, animate = true, imgDataUrls = null) {
   div.innerHTML = `
     <div class="msg-av">${av}</div>
     <div class="msg-bub">${bubContent}</div>`;
+  const wasNearBottom = wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 80;
   wrap.appendChild(div);
-  wrap.scrollTop = wrap.scrollHeight;
+  if (animate && (role === 'ai' || role === 'assistant') && wasNearBottom) {
+    wrap.scrollTop = Math.max(0, div.offsetTop - 12); // an answer is read from its top
+  } else {
+    wrap.scrollTop = wrap.scrollHeight;
+  }
 }
 
 function addTyping() {
@@ -8319,8 +8348,12 @@ async function generateFollowUpChips() {
       };
       row.appendChild(btn);
     });
+    // Show the chips only if that can be done without pushing the top of the
+    // answer out of view; a long answer stays where the reader is.
+    const answer = [...wrap.querySelectorAll('.msg.ai')].pop();
+    const wasReading = answer && wrap.scrollTop > answer.offsetTop - wrap.clientHeight && wrap.scrollTop <= answer.offsetTop + 8;
     wrap.appendChild(row);
-    wrap.scrollTop = wrap.scrollHeight;
+    if (wasReading) wrap.scrollTop = Math.min(wrap.scrollHeight - wrap.clientHeight, Math.max(wrap.scrollTop, answer.offsetTop - 12));
   } catch(e) {
     // Fail silently — chips are non-critical
   }
@@ -8754,6 +8787,7 @@ Be concise but clinically complete. Do not invent values not provided. If data i
           </div>
         </div>`;
       body.style.opacity = '1';
+      revealAnswerTop(body.querySelector('.ref-letter-card'));
     }, 130);
   } catch(e) {
     body.style.opacity = '0';
@@ -18437,6 +18471,7 @@ async function interpretImaging(fieldId) {
 
     resEl.innerHTML = renderMarkdown(text)
       + '<div class="img-ai-disclaimer">⚠️ <b>AI image interpretation — not a validated diagnostic tool.</b> Treat this as a second opinion only. Confirm findings with the responsible senior clinician or radiologist before acting on them.</div>';
+    revealAnswerTop(resEl);
   } catch (e) {
     resEl.innerHTML = `<div style="color:var(--danger)">⚠ ${escHtml(e.message)}</div>`;
   } finally {
@@ -24780,6 +24815,7 @@ WARD SUMMARY: Total patients, any critical concerns, general overnight plan.`;
     const text = data.choices?.[0]?.message?.content || '';
     output.innerHTML = renderMarkdown(text);
     copyBtn.style.display = '';
+    revealAnswerTop(output);
   } catch(e) {
     output.innerHTML = `<div class="hov-error">❌ ${e.message}</div>`;
   } finally {
@@ -24885,6 +24921,7 @@ async function pcomRomanize() {
     if (!resp.ok) throw new Error(data.error?.message || resp.statusText);
     const romanized = data.choices?.[0]?.message?.content || '';
     body.innerHTML = renderMarkdown(romanized);
+    revealAnswerTop(body);
   } catch(e) {
     body.innerHTML = `<div class="pcom-error">❌ ${e.message}</div>`;
     section.style.display = 'none';
@@ -24981,6 +25018,7 @@ Keep it concise but complete. Do not use bullet points as a crutch — mix with 
     copyBtn.style.display     = '';
     editBtn.style.display     = '';
     romanizeBtn.style.display = (_pcomLang === 'Tamil') ? '' : 'none';
+    revealAnswerTop(output);
   } catch(e) {
     output.innerHTML = `<div class="pcom-error">❌ ${e.message}</div>`;
   } finally {
@@ -25147,6 +25185,7 @@ Be specific to the condition in the previous note, not generic. Do not invent de
     _caPrepRawText = text;
     output.innerHTML = renderMarkdown(text);
     copyBtn.style.display = '';
+    revealAnswerTop(output);
   } catch(e) {
     output.innerHTML = `<div class="pcom-error">❌ ${e.message}</div>`;
   } finally {
@@ -25195,6 +25234,7 @@ async function generateCaSummary() {
     _caSummaryRawText = text;
     output.innerHTML = renderMarkdown(text);
     copyBtn.style.display = '';
+    revealAnswerTop(output);
   } catch(e) {
     output.innerHTML = `<div class="pcom-error">❌ ${e.message}</div>`;
   } finally {
@@ -25279,6 +25319,7 @@ Use formal, professional letter language throughout. Match the patient's gender 
     _caMemoRawText = text;
     output.innerHTML = renderMarkdown(text);
     copyBtn.style.display = '';
+    revealAnswerTop(output);
   } catch(e) {
     output.innerHTML = `<div class="pcom-error">❌ ${e.message}</div>`;
   } finally {
@@ -25898,6 +25939,7 @@ Never invent findings that were not given. Keep it concise and scannable. Avoid 
     _rsRawText = text;
     output.innerHTML = renderMarkdown(text);
     copyBtn.style.display = '';
+    revealAnswerTop(output);
   } catch(e) {
     output.innerHTML = `<div class="pcom-error">❌ ${e.message}</div>`;
   } finally {
