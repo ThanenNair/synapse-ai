@@ -946,6 +946,24 @@ select.finput{appearance:none;background-image:url("data:image/svg+xml,%3Csvg xm
   0%  {transform:translateX(-130%) skewX(-12deg);}
   100%{transform:translateX(320%) skewX(-12deg);}
 }
+/* Pause the always-on button shimmer after 30s without activity (saves CPU/battery), and respect reduced-motion */
+body.calm .btn-synapse,body.calm .btn-synapse::before,body.calm .btn-synapse::after,body.calm .ctx-dot{animation-play-state:paused;}
+@media (prefers-reduced-motion:reduce){.btn-synapse,.btn-synapse::before,.btn-synapse::after,.ctx-dot{animation:none;}}
+/* Jump-to-section chips above long answers */
+.jump-row{display:flex;flex-wrap:wrap;align-items:center;gap:.3rem;margin:0 0 .65rem;padding-bottom:.55rem;border-bottom:1px dashed var(--border);}
+.jump-lbl{font-size:.64rem;font-weight:700;text-transform:uppercase;letter-spacing:.6px;color:var(--text-muted);margin-right:.15rem;}
+.jump-chip{border:1px solid var(--border);background:var(--bg);color:var(--text);border-radius:999px;padding:.14rem .6rem;font-size:.7rem;font-family:inherit;cursor:pointer;transition:border-color .18s,color .18s;}
+.jump-chip:hover{border-color:var(--accent);color:var(--accent);}
+/* Stop / Try again */
+#genStop,#genRetry{position:fixed;left:50%;transform:translateX(-50%);z-index:99990;display:none;align-items:center;gap:.6rem;background:#111827;color:#fff;border:1px solid rgba(255,255,255,.14);border-radius:999px;font-family:'Roboto',sans-serif;font-size:.78rem;box-shadow:0 8px 24px rgba(0,0,0,.35);}
+#genStop{bottom:84px;padding:.5rem 1rem;font-weight:600;cursor:pointer;}
+#genRetry{bottom:84px;padding:.45rem .5rem .45rem 1rem;max-width:min(88vw,560px);}
+#genStop.on,#genRetry.on{display:flex;}
+#genStop .gs-sq{width:10px;height:10px;border-radius:2px;background:#f87171;flex-shrink:0;}
+#genRetry .gr-msg{flex:1;min-width:0;line-height:1.35;}
+#genRetry button{border:none;cursor:pointer;font-family:inherit;}
+#genRetry .gr-go{background:var(--grad-primary);color:#fff;font-weight:600;font-size:.76rem;padding:.35rem .85rem;border-radius:999px;flex-shrink:0;}
+#genRetry .gr-x{background:rgba(255,255,255,.14);color:#fff;width:22px;height:22px;border-radius:50%;flex-shrink:0;font-size:.75rem;line-height:1;}
 .btn-sm{
   padding:.38rem .75rem;border-radius:6px;border:1.5px solid var(--border);
   background:#fff;font-size:.72rem;font-weight:500;color:var(--text-muted);
@@ -3209,6 +3227,7 @@ body.dark #app::before{
     <div class="notepad-status" id="notepadStatus"></div>
     <div class="modal-actions">
       <button class="btn-cancel" onclick="closeModal('notepadModal')">Cancel</button>
+      <button class="btn-cancel" id="notepadSortBtn" onclick="notepadSortLocal()" title="Files your text by its headings (History, O/E, Impression, Plan…). No AI, no wait, no cost.">Sort instantly (no AI)</button>
       <button class="btn-save" id="notepadGoBtn" onclick="notepadExtract()">Continue → Fill Form</button>
     </div>
   </div>
@@ -6881,6 +6900,17 @@ function _lfApply(parsed) {
   return kept;
 }
 
+// Saving rewrites the whole History each time, so while you type in the hospital
+// tab it is batched (a few seconds after you pause) instead of on every keystroke.
+let _lfSaveT = 0;
+function _lfSaveSoon(now) {
+  clearTimeout(_lfSaveT);
+  const go = () => { _lfSaveT = 0; saveCurrentSession(); renderSidebar(); };
+  if (now) go(); else _lfSaveT = setTimeout(go, 3500);
+}
+window.addEventListener('pagehide', () => { if (_lfSaveT) _lfSaveSoon(true); });
+document.addEventListener('visibilitychange', () => { if (document.hidden && _lfSaveT) _lfSaveSoon(true); });
+
 function lfReceive(note) {
   const sig = JSON.stringify([note.patientKey, note.boxes]);
   if (sig === LF.lastSig) return;
@@ -6891,8 +6921,7 @@ function lfReceive(note) {
   const kept = _lfApply(parsed);
   LF.lastSig = sig;
   updateCtx();
-  saveCurrentSession();
-  renderSidebar();
+  _lfSaveSoon();
   const filled = LF_FIELDS.filter(id => document.getElementById(id)?.value.trim()).length;
   const time = new Date().toLocaleTimeString('en-MY', { hour:'2-digit', minute:'2-digit' });
   lfStatus(`Live · ${document.getElementById('pt_name').value.trim() || 'patient'} · ${filled} fields · updated ${time}` +
@@ -7060,7 +7089,7 @@ function anonInstall() {
     } catch (e) {}
     return new Response(text, { status: resp.status, statusText: resp.statusText, headers });
   };
-  wrapped.__anon = true;
+  wrapped.__anon = true; wrapped.__gen = real.__gen;
   window.fetch = wrapped;
 }
 anonInstall();
@@ -7077,6 +7106,205 @@ function toggleAnon() {
   localStorage.setItem(ukey('anonymise'), ANON_ON() ? '0' : '1');
   anonRefresh();
 }
+
+
+// ─── STOP · TRY AGAIN · FRIENDLIER ERRORS ───────────
+// One wrapper around the AI call gives every tool: a Stop button while an answer
+// is being written, one automatic retry on a network blip or a busy server,
+// plain-language error messages, and a "Try again" bar when something fails.
+// Background jobs (OrthoBullets search, follow-up suggestions, learning points)
+// are flagged bg:true: they never show Stop and are not cancelled by it.
+const GEN = { active: new Map(), seq: 0, origin: null, failed: null, depth: 0, showT: 0, hideT: 0 };
+const _genSleep = ms => new Promise(r => setTimeout(r, ms));
+function genError(message, name) { const e = new Error(message); e.friendly = true; if (name) e.name = name; return e; }
+function genFriendly(status, raw) {
+  if (status === 401 || status === 403) return "Your OpenRouter key wasn't accepted. Open Settings and check the key.";
+  if (status === 402) return 'Your OpenRouter credit has run out. Add credit at openrouter.ai, then try again.';
+  if (status === 408) return 'The AI took too long to answer. Please try again.';
+  if (status === 429) return 'The AI service is busy right now (too many requests). Wait a few seconds, then try again.';
+  if (status >= 500) return 'The AI service had a problem. Please try again in a moment.';
+  return raw;
+}
+
+function genEnsureUi() {
+  if (document.getElementById('genStop')) return;
+  const stop = document.createElement('button');
+  stop.id = 'genStop'; stop.type = 'button'; stop.innerHTML = '<span class="gs-sq"></span>Stop'; stop.onclick = genStopAll;
+  const bar = document.createElement('div');
+  bar.id = 'genRetry'; bar.setAttribute('role', 'status');
+  bar.innerHTML = '<span class="gr-msg" id="grMsg"></span><button type="button" class="gr-go">Try again</button><button type="button" class="gr-x" title="Dismiss">✕</button>';
+  bar.querySelector('.gr-go').onclick = genRetry;
+  bar.querySelector('.gr-x').onclick = genBarHide;
+  document.body.append(stop, bar);
+}
+function genUi() {
+  genEnsureUi();
+  clearTimeout(GEN.showT);
+  const btn = document.getElementById('genStop');
+  if ([...GEN.active.values()].some(e => !e.bg)) GEN.showT = setTimeout(() => btn.classList.add('on'), 400);
+  else btn.classList.remove('on');
+}
+function genBar(msg) {
+  genEnsureUi();
+  document.getElementById('grMsg').textContent = msg;
+  document.querySelector('#genRetry .gr-go').style.display = GEN.failed && GEN.failed.origin ? '' : 'none';
+  document.getElementById('genRetry').classList.add('on');
+  clearTimeout(GEN.hideT); GEN.hideT = setTimeout(genBarHide, 60000);
+}
+function genBarHide() { const b = document.getElementById('genRetry'); if (b) b.classList.remove('on'); }
+function genFail(entry, message) {
+  if (entry.bg) return;
+  GEN.failed = { origin: entry.origin, message };
+  genBar(message);
+}
+function genStopAll() {
+  GEN.active.forEach(e => { if (!e.bg) { e.stopped = true; try { e.ctl && e.ctl.abort(); } catch (_) {} } });
+}
+
+function genWatch(resp, entry, end) {
+  const reader = resp.body.getReader();
+  let finished = false;
+  const finish = err => {
+    if (finished) return; finished = true; end();
+    if (err) genFail(entry, entry.stopped ? 'Stopped.' : 'The connection dropped while the answer was coming in.');
+  };
+  const body = new ReadableStream({
+    async pull(c) {
+      try { const r = await reader.read(); if (r.done) { finish(); c.close(); } else c.enqueue(r.value); }
+      catch (e) { finish(e); c.error(entry.stopped ? genError('Stopped.', 'AbortError') : e); }
+    },
+    cancel(reason) { finish(); return reader.cancel(reason); }
+  });
+  const h = new Headers(resp.headers); h.delete('content-length');
+  return new Response(body, { status: resp.status, statusText: resp.statusText, headers: h });
+}
+
+function genInstall() {
+  if (window.fetch && window.fetch.__gen) return;
+  const real = window.fetch;
+  const wrapped = async function(input, init) {
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    if (!url.includes(ANON_URL) || !init) return real.call(this, input, init);
+    const self = this;
+    const entry = { bg: !!init.bg, origin: GEN.origin, stopped: false, ctl: null };
+    const id = ++GEN.seq;
+    GEN.active.set(id, entry);
+    if (!entry.bg) { genBarHide(); GEN.failed = null; }
+    genUi();
+    const end = () => { GEN.active.delete(id); genUi(); };
+    const callerSignal = init.signal;
+    let resp;
+    try {
+      for (let attempt = 1; ; attempt++) {
+        const ctl = new AbortController(); entry.ctl = ctl;
+        let timedOut = false;
+        const onCallerAbort = () => ctl.abort();
+        if (callerSignal) { if (callerSignal.aborted) ctl.abort(); else callerSignal.addEventListener('abort', onCallerAbort, { once: true }); }
+        const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, 120000);
+        const opts = Object.assign({}, init, { signal: ctl.signal }); delete opts.bg;
+        try {
+          resp = await real.call(self, input, opts);
+          clearTimeout(timer);
+        } catch (e) {
+          clearTimeout(timer);
+          if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
+          if (entry.stopped) throw genError('Stopped.', 'AbortError');
+          if (callerSignal && callerSignal.aborted) throw e;                       // the caller's own cancel or timeout
+          if (attempt === 1 && (timedOut || e.name === 'TypeError')) {            // one quiet retry
+            await _genSleep(1200);
+            if (entry.stopped) throw genError('Stopped.', 'AbortError');
+            continue;
+          }
+          throw genError(timedOut ? 'The AI took too long to answer. Please try again.' : "Couldn't reach the AI service. Check your internet connection, then try again.");
+        }
+        if (!resp.ok && attempt === 1 && [429, 502, 503, 504].includes(resp.status)) {
+          try { resp.body && resp.body.cancel(); } catch (_) {}
+          await _genSleep(resp.status === 429 ? 2500 : 1200);
+          if (entry.stopped) throw genError('Stopped.', 'AbortError');
+          continue;
+        }
+        break;
+      }
+    } catch (e) {
+      end(); genFail(entry, entry.stopped ? 'Stopped.' : e.message);
+      throw e;
+    }
+    const headers = new Headers(resp.headers);
+    if (!resp.ok) {
+      end();
+      const raw = await resp.text();
+      let msg = '', code;
+      try { const j = JSON.parse(raw); msg = (j.error && j.error.message) || ''; code = j.error && j.error.code; } catch (e) {}
+      const friendly = genFriendly(resp.status, msg) || ('The AI service returned an error (' + resp.status + ').');
+      genFail(entry, friendly);
+      headers.set('content-type', 'application/json'); headers.delete('content-length');
+      return new Response(JSON.stringify({ error: { message: friendly, raw: msg, code } }), { status: resp.status, statusText: resp.statusText, headers });
+    }
+    if ((resp.headers.get('content-type') || '').includes('text/event-stream') && resp.body) return genWatch(resp, entry, end);
+    end();
+    return resp;
+  };
+  wrapped.__gen = true; wrapped.__anon = real.__anon;
+  window.fetch = wrapped;
+}
+genInstall();
+
+function genRetry() {
+  const f = GEN.failed;
+  genBarHide();
+  if (!f || !f.origin) return;
+  const o = f.origin;
+  if (o.name === 'sendChat') return genRetryChat(o);
+  const fn = window[o.name];
+  if (typeof fn === 'function') fn.apply(null, o.args || []);
+}
+// Drops the unfinished turn (the question, and any partial or error reply) and asks again
+function genRetryChat(o) {
+  const wrap = document.getElementById('chatMessages');
+  while (S.chat.length && S.chat[S.chat.length - 1].role === 'assistant' && S.chat[S.chat.length - 1].stopped) S.chat.pop();
+  if (S.chat.length && S.chat[S.chat.length - 1].role === 'user') S.chat.pop();
+  const chips = document.getElementById('followupChips'); if (chips) chips.remove();
+  const lastAi = wrap.lastElementChild; if (lastAi && lastAi.classList.contains('ai')) lastAi.remove();
+  const lastUser = wrap.lastElementChild; if (lastUser && lastUser.classList.contains('user')) lastUser.remove();
+  document.getElementById('chatInput').value = o.chat ? o.chat.text : '';
+  S.attachments = o.chat ? o.chat.atts : [];
+  sendChat();
+}
+
+// Remember which button started the work, so Try again can repeat it
+(function genWrapOrigins() {
+  ['sendChat','generateSynapse','generateEntry','generateRefLetter','interpretImaging','generateProcNote','notepadExtract','fillFromDictation',
+   'confirmFillFromPatientInfoImages','generateHandover','pcomRomanize','generatePatComms','generateCaPrep','generateCaSummary','generateCaMemo',
+   'generateCaTeachingFromNote','generateLearningNotepad','generateRiskScores'].forEach(name => {
+    const f = window[name];
+    if (typeof f !== 'function' || f.__gen) return;
+    const w = function(...args) {
+      if (GEN.depth === 0) {
+        GEN.origin = { name, args };
+        if (name === 'sendChat') { const i = document.getElementById('chatInput'); GEN.origin.chat = { text: i ? i.value : '', atts: S.attachments.slice() }; }
+      }
+      GEN.depth++;
+      let r;
+      try { r = f.apply(this, args); } catch (e) { GEN.depth--; throw e; }
+      return Promise.resolve(r).finally(() => { GEN.depth--; });
+    };
+    w.__gen = true;
+    window[name] = w;
+  });
+})();
+
+// Pause the always-on button shimmer after 30 s without activity
+(function calmWhenIdle() {
+  let t = 0, last = 0;
+  const wake = () => {
+    const n = Date.now();
+    if (n - last < 1000 && !document.body.classList.contains('calm')) return;
+    last = n; document.body.classList.remove('calm');
+    clearTimeout(t); t = setTimeout(() => document.body.classList.add('calm'), 30000);
+  };
+  ['mousemove', 'pointerdown', 'keydown', 'wheel', 'touchstart', 'scroll'].forEach(ev => window.addEventListener(ev, wake, { passive: true, capture: true }));
+  wake();
+})();
 
 // ─── BACKUP / RESTORE ───────────────────────────────
 // One encrypted file (AES-GCM, key from a passphrase via PBKDF2). The file
@@ -7593,7 +7821,7 @@ Use formal medical language. Be specific. Acknowledge limitations when informati
     checkAndAlertClinical(Object.values(d2).join(' ') + ' ' + fullText);
 
   } catch(e) {
-    appendOutput('synapse', `⚠ Error: ${e.message}\n\nPlease check your API key in Settings and ensure you have an active internet connection.`);
+    if (e.name !== 'AbortError') appendOutput('synapse', e.friendly ? `⚠ ${e.message}` : `⚠ Error: ${e.message}\n\nPlease check your API key in Settings and ensure you have an active internet connection.`);
   } finally {
     btn.innerHTML = `<svg width="16" height="16" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z"/></svg> Synapse`;
     btn.disabled = false;
@@ -7734,8 +7962,59 @@ function genStatusStart(root, phrases) {
 }
 // Brings the START of a freshly generated answer into view (never its end).
 // It leaves the page alone if the top is already visible.
+function _scrollParentOf(node) {
+  let sc = node.parentElement;
+  while (sc && sc !== document.body && sc !== document.documentElement) {
+    if (/auto|scroll/.test(getComputedStyle(sc).overflowY) && sc.scrollHeight > sc.clientHeight + 1) return sc;
+    sc = sc.parentElement;
+  }
+  return document.scrollingElement || document.documentElement;
+}
+function scrollToEl(target) {
+  const sc = _scrollParentOf(target);
+  const page = sc === document.scrollingElement || sc === document.documentElement;
+  const top = page ? 0 : sc.getBoundingClientRect().top;
+  sc.scrollBy({ top: target.getBoundingClientRect().top - top - 14, behavior: 'smooth' });
+}
+
+// A row of "Jump to" chips above a long, sectioned answer. It sits outside the
+// answer text, so Copy and saved History never include it.
+function addJumpLinks(root, inside) {
+  if (!root) return;
+  if (root._jumpRow) { root._jumpRow.remove(); root._jumpRow = null; }
+  const body = root.classList && root.classList.contains('out-card') ? root.querySelector('.out-card-body') : root;
+  if (!body) return;
+  const heads = [];
+  body.querySelectorAll('.md-h1,.md-h2,.md-h3,.md-line').forEach(n => {
+    let label = n.textContent.trim();
+    if (n.classList.contains('md-line')) {                      // a line that is only a bold title
+      if (n.children.length !== 1 || n.firstElementChild.tagName !== 'STRONG') return;
+      const strip = t => t.trim().replace(/[:：]\s*$/, '');
+      if (strip(n.textContent) !== strip(n.firstElementChild.textContent) || label.length > 60) return;
+    }
+    label = label.replace(/[:：]\s*$/, '');
+    if (label) heads.push({ n, label });
+  });
+  if (heads.length < 3 || body.textContent.length < 1200) return;
+  const row = document.createElement('div');
+  row.className = 'jump-row';
+  row.innerHTML = '<span class="jump-lbl">Jump to</span>';
+  heads.slice(0, 10).forEach(h => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'jump-chip';
+    b.textContent = h.label.length > 30 ? h.label.slice(0, 29) + '…' : h.label;
+    b.title = h.label;
+    b.onclick = () => scrollToEl(h.n);
+    row.appendChild(b);
+  });
+  if (inside) body.insertBefore(row, body.firstChild); else body.insertAdjacentElement('beforebegin', row);
+  root._jumpRow = row;
+}
+function jumpRowsClear() { document.querySelectorAll('.jump-row').forEach(r => r.remove()); }
+
 function revealAnswerTop(el) {
   if (!el) return;
+  addJumpLinks(el);
   // New cards slide in; measure only once that has finished or the scroll overshoots
   const settle = () => {
     const anims = (el.getAnimations ? el.getAnimations({ subtree: true }) : [])
@@ -7745,15 +8024,11 @@ function revealAnswerTop(el) {
   requestAnimationFrame(() => requestAnimationFrame(() => settle().then(() => {
     if (!el.isConnected) return;
     if (el.scrollHeight > el.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(el).overflowY)) el.scrollTop = 0;
-    const prev = el.previousElementSibling;
-    const anchor = prev && /(^|-)hdr\b|header/.test(prev.className || '') ? prev : el; // keep a title row above the answer
-    let sc = anchor.parentElement;
-    while (sc && sc !== document.body && sc !== document.documentElement) {
-      if (/auto|scroll/.test(getComputedStyle(sc).overflowY) && sc.scrollHeight > sc.clientHeight + 1) break;
-      sc = sc.parentElement;
-    }
-    const page = !sc || sc === document.body || sc === document.documentElement;
-    if (page) sc = document.scrollingElement || document.documentElement;
+    let anchor = el;                                   // keep a title row / jump chips above the answer
+    while (anchor.previousElementSibling && /(^|-)hdr\b|header|jump-row/.test(anchor.previousElementSibling.className || '')) anchor = anchor.previousElementSibling;
+    if (el.classList.contains('out-card') || el.classList.contains('ref-letter-card')) anchor = el;
+    const sc = _scrollParentOf(anchor);
+    const page = sc === document.scrollingElement || sc === document.documentElement;
     const box = page ? { top: 0, bottom: window.innerHeight } : sc.getBoundingClientRect();
     const rect = anchor.getBoundingClientRect(), top = rect.top;
     // Leave it if its top is in view and either all of it fits or it already starts near the top
@@ -7929,6 +8204,7 @@ async function obSearch(question, previousQuestion) {
   const timer = setTimeout(() => ctl.abort(), 45000);
   try {
     const resp = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      bg: true,
       method: 'POST',
       signal: ctl.signal,
       headers: { 'Content-Type':'application/json', 'Authorization':`Bearer ${S.apiKey}`, 'X-Title':'Synapse AI' },
@@ -8179,6 +8455,7 @@ Always recommend consulting senior clinicians for patient-specific decisions.`)
     const chatDecoder = new TextDecoder();
     let fullText = '';
     let chatBuf = '';
+    let streamBroke = false;
 
     try {
       while (true) {
@@ -8199,7 +8476,10 @@ Always recommend consulting senior clinicians for patient-specific decisions.`)
         }
       }
     } catch(streamErr) {
-      if (!fullText) fullText = `⚠ Error receiving response — ${streamErr.message}`;
+      streamBroke = true;
+      const wasStopped = streamErr.name === 'AbortError';
+      if (!fullText) fullText = wasStopped ? '⚠ Stopped before an answer arrived.' : `⚠ ${streamErr.friendly ? streamErr.message : 'The connection dropped while the answer was coming in.'}`;
+      else fullText += wasStopped ? '\n\n_(Stopped early, so this answer is incomplete.)_' : '\n\n_(The connection dropped, so this answer may be incomplete.)_';
     } finally {
       stopChatStatus();
       // Only follow the new message down if the user hasn't scrolled away to
@@ -8219,6 +8499,7 @@ Always recommend consulting senior clinicians for patient-specific decisions.`)
       avEl.textContent = 'S';
       aiDiv.appendChild(avEl);
       aiDiv.appendChild(aiBub);
+      addJumpLinks(aiBub, true);
       chatWrap.appendChild(aiDiv);
       if (wasNearBottom) {
         // Bring the START of the new answer into view, rather than jumping to its end
@@ -8227,9 +8508,10 @@ Always recommend consulting senior clinicians for patient-specific decisions.`)
       }
       if (fullText && !fullText.startsWith('⚠')) {
         const reply = { role: 'assistant', content: fullText };
+        if (streamBroke) reply.stopped = true;   // lets Try again drop this unfinished turn
         S.chat.push(reply);
         saveCurrentSession();
-        generateFollowUpChips();
+        if (!streamBroke) generateFollowUpChips();
         if (obPromise) {
           let obEl = obBoxEl({ status: 'searching' });
           aiBub.prepend(obEl);
@@ -8247,7 +8529,11 @@ Always recommend consulting senior clinicians for patient-specific decisions.`)
 
   } catch(e) {
     removeTyping(typingEl);
-    if (/fetch|network|failed to fetch/i.test(e.message)) {
+    if (e.name === 'AbortError') {
+      appendMsg('ai', '⚠ Stopped.');
+    } else if (e.friendly) {
+      appendMsg('ai', `⚠ ${e.message}`);
+    } else if (/fetch|network|failed to fetch/i.test(e.message)) {
       appendMsg('ai', `📡 **Network error** — could not reach OpenRouter. Check your internet connection and try again.\n\n_${e.message}_`);
     } else {
       appendMsg('ai', `⚠ **Unexpected error** — ${e.message}`);
@@ -8316,6 +8602,7 @@ async function generateFollowUpChips() {
   if (!S.apiKey || S.chat.length < 2) return;
   try {
     const resp = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      bg: true,
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -17686,6 +17973,7 @@ function startNewSession() {
   S.chat = [];
   S.liveKey = null; S.liveApplied = {};
   caResetTools(); // Follow-Up Prep, Consult Summary and MEMO belong to one patient only
+  jumpRowsClear();
 
   // Reset chat UI
   document.getElementById('chatMessages').innerHTML = `
@@ -17841,6 +18129,7 @@ function loadSession(sessionId) {
   try{var _ss=JSON.parse(sessionStorage.getItem('sai_session')||'{}');_ss.sessionId=S.sessionId;sessionStorage.setItem('sai_session',JSON.stringify(_ss));}catch(e){}
   S.chat = sess.messages || [];
   S.liveKey = sess.liveKey || null; S.liveApplied = sess.liveApplied || {};
+  jumpRowsClear();
 
   // Attached images aren't saved with a session, so never carry one patient's into another
   if (_outgoingSessId !== sessionId) {
@@ -24659,6 +24948,29 @@ function openNotepad() {
   setTimeout(() => document.getElementById('notepadText')?.focus(), 120);
 }
 
+// Same headings-based sorter Live Fill uses, applied to pasted text. Only empty
+// boxes are filled, so nothing you have already written is overwritten.
+function notepadSortLocal() {
+  const text = document.getElementById('notepadText').value.trim();
+  const status = document.getElementById('notepadStatus');
+  if (!text) { status.className = 'notepad-status err'; status.textContent = 'Paste or type some notes first.'; return; }
+  const parsed = lfParse([{ label: 'Subjective', text }]);
+  let filled = 0, skipped = 0;
+  LF_FIELDS.forEach(id => {
+    const el = document.getElementById(id);
+    let v = parsed[id];
+    if (!el || !v) return;
+    if (el.tagName === 'INPUT') v = v.replace(/\s*\n+\s*/g, '; ');
+    if (el.value.trim()) { skipped++; return; }
+    el.value = v; filled++;
+  });
+  updateCtx();
+  if (!filled) { status.className = 'notepad-status err'; status.textContent = skipped ? 'Those boxes already have text, so nothing was changed.' : 'Nothing recognisable found. Try headings such as Impression:, O/E, Plan:.'; return; }
+  status.className = 'notepad-status ok';
+  status.textContent = `✓ Sorted into ${filled} field${filled !== 1 ? 's' : ''} instantly${skipped ? ` (${skipped} already filled, left alone)` : ''}. Please check them.`;
+  setTimeout(() => { closeModal('notepadModal'); document.getElementById('notepadText').value = ''; }, 1500);
+}
+
 async function notepadExtract() {
   const text = document.getElementById('notepadText').value.trim();
   const status = document.getElementById('notepadStatus');
@@ -25436,6 +25748,7 @@ async function caGenerateTeachingPoints(sessionId) {
     const userPrompt = `PATIENT INFORMATION:\n${patCtx || '(none entered)'}\n\nSYNAPSE AI CHAT (Clinic Assistant Tab 1):\n${chatText || '(none)'}\n\nFOLLOW-UP PREP (Clinic Assistant Tab 2):\n${prepText || '(none)'}\n\nCONSULT SUMMARY (Clinic Assistant Tab 3):\n${summaryText || '(none)'}\n\nGENERATED CLINICAL ENTRIES (homescreen):\n${outputsText || '(none)'}\n\nGenerate the teaching points for this encounter.`;
 
     const resp = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      bg: true,
       method: 'POST',
       headers: { 'Content-Type':'application/json', 'Authorization':`Bearer ${S.apiKey}`, 'HTTP-Referer': location.href },
       body: JSON.stringify({ model: S.model, messages: [{ role:'system', content: _caTeachingSysPrompt() }, { role:'user', content: userPrompt }], temperature: 0.35 })
@@ -25986,6 +26299,7 @@ function caResetTools() {
   _caResetMemo();
 }
 function _caResetMemo() {
+  jumpRowsClear();
   const memoIn = document.getElementById('caMemoInput'); if (memoIn) memoIn.value = '';
   const memoOut = document.getElementById('caMemoOutput'); if (memoOut) memoOut.innerHTML = '<div class="ca-output-empty">Describe the MEMO you need, then click <strong>Generate MEMO</strong>.</div>';
   const memoCopy = document.getElementById('caMemoCopyBtn'); if (memoCopy) memoCopy.style.display = 'none';
