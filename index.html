@@ -3175,6 +3175,29 @@ body.dark #app::before{
   </div>
 </div>
 
+<!-- ══════════ BACKUP / RESTORE MODAL ══════════ -->
+<div class="overlay" id="bkModal" style="z-index:300">
+  <div class="modal">
+    <div class="modal-title" id="bkTitle">Export backup</div>
+    <div class="modal-desc" id="bkDesc"></div>
+    <div id="bkFileWrap" style="display:none">
+      <label class="modal-label">Backup file</label>
+      <input class="modal-input" id="bkFile" type="file" accept=".synapse,application/json"/>
+    </div>
+    <label class="modal-label">Passphrase</label>
+    <input class="modal-input pw-mask" id="bkPass" type="text" placeholder="At least 8 characters" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other"/>
+    <div id="bkConfirmWrap">
+      <label class="modal-label">Confirm passphrase</label>
+      <input class="modal-input pw-mask" id="bkPass2" type="text" placeholder="Re-enter passphrase" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other"/>
+    </div>
+    <div class="notepad-status" id="bkStatus"></div>
+    <div class="modal-actions">
+      <button class="btn-cancel" onclick="closeModal('bkModal')">Cancel</button>
+      <button class="btn-save" id="bkGo" onclick="bkGo()">Continue</button>
+    </div>
+  </div>
+</div>
+
 <!-- ══════════ NOTEPAD MODAL (paste → AI fills Tab 2) ══════════ -->
 <div class="overlay" id="notepadModal">
   <div class="modal" style="width:580px;max-width:92vw;">
@@ -3269,6 +3292,7 @@ body.dark #app::before{
         onkeydown="if(event.key==='Enter')doLogin()"/>
       <button class="login-submit" onclick="doLogin()">Sign In</button>
       <div class="login-toggle">No account? <a onclick="showRegister()">Create one</a></div>
+      <div class="login-toggle" style="margin-top:.35rem;">Moving computers? <a onclick="bkOpen('import')">Restore from a backup file</a></div>
     </div>
     <!-- REGISTER -->
     <div id="registerFormWrap" style="display:none">
@@ -4084,6 +4108,24 @@ body.dark #app::before{
           </div>
         </div>
       </div>
+      <div class="settings-sec">
+        <div class="settings-sec-title">Privacy</div>
+        <div class="settings-row">
+          <span class="settings-row-label">Anonymise before AI</span>
+          <button class="dark-toggle" id="stAnonToggle" onclick="toggleAnon()" role="switch" aria-checked="false">
+            <span class="dark-toggle-knob"></span>
+          </button>
+        </div>
+        <div style="font-size:.68rem;color:var(--text-muted);line-height:1.5;margin-top:.3rem;">Swaps the patient's name, MRN, IC, phone and email for placeholders before anything is sent to the AI, then puts them back in the answer you see. Best effort: a name typed only inside a chat message may not be caught, and images can't be anonymised (you'll be asked first).</div>
+      </div>
+      <div class="settings-sec">
+        <div class="settings-sec-title">Backup</div>
+        <div style="display:flex;gap:.5rem;flex-wrap:wrap;">
+          <button class="btn-cancel" onclick="bkOpen('export')">⬇ Export backup</button>
+          <button class="btn-cancel" onclick="bkOpen('import')">⬆ Restore backup</button>
+        </div>
+        <div style="font-size:.68rem;color:var(--text-muted);line-height:1.5;margin-top:.3rem;">One encrypted file with your account, history, notes and settings (including your API key). Use it to move to another computer. Keep the passphrase safe: it can't be recovered.</div>
+      </div>
       <div class="settings-sec" id="stSecuritySec" style="display:none">
         <div class="settings-sec-title">Security</div>
         <div class="settings-row">
@@ -4165,7 +4207,7 @@ body.dark #app::before{
         </div>
         <div class="panel-hdr-text">
           <div class="panel-title">Patient Information</div>
-          <div class="panel-sub">Fill in what you have · All fields optional</div>
+          <div class="panel-sub" id="piSub">Fill in what you have · All fields optional</div>
         </div>
         <button class="pi-clip-btn" id="piClipBtn" onclick="document.getElementById('piImgInput').click()" title="Attach patient notes image — AI will read and fill form">
           <svg width="15" height="15" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/></svg>
@@ -6023,6 +6065,7 @@ function showApp(showWelcome = false) {
   }
   updateApiStatus();
   lfSet(localStorage.getItem(ukey('livefill_on')) === '1', false);
+  anonRefresh();
   // Set header user badge
   const initials = S.currentUser.slice(0,2).toUpperCase();
   document.getElementById('hdrUserAv').textContent   = initials;
@@ -6856,6 +6899,288 @@ function lfReceive(note) {
     (kept ? ` · ${kept} kept as you edited` : ''), 'live');
 }
 
+
+// ─── ANONYMISE BEFORE AI ────────────────────────────
+// Wraps the chat-completions call. When switched on, the patient's name, MRN,
+// IC, phone numbers and emails are swapped for placeholders on the way out and
+// put back in the reply on the way in. It works on text only.
+const ANON_URL = 'openrouter.ai/api/v1/chat/completions';
+const ANON_SKIP = new Set(['patient','mr','mrs','ms','miss','madam','encik','puan','cik','dr','baby','infant','boy','girl','male','female','old','year','years','the','and','bin','binti','bte','anak','son','daughter','for','with']);
+const ANON_ON = () => !!S.currentUser && localStorage.getItem(ukey('anonymise')) === '1';
+const _anonEsc = t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Names and numbers to hide: the open patient plus everyone saved in History
+// (learning points are written for the previous patient, not the open one).
+function _anonIdentities() {
+  const people = [];
+  const cur = collectPatient();
+  people.push({ name: cur.pt_name, mrn: cur.pt_ic });
+  try { getSessions().forEach(s => people.push({ name: s.patientData?.pt_name || s.patientName, mrn: s.patientData?.pt_ic })); } catch (e) {}
+  return people;
+}
+
+function anonBuild() {
+  const map = {};            // placeholder → original
+  const rules = [];          // [RegExp, placeholder]
+  let n = 0;
+  const seen = new Set();
+  const add = (re, ph, orig) => { rules.push([re, ph]); map[ph] = orig; };
+  _anonIdentities().forEach(p => {
+    const name = String(p.name || '').replace(/\s+/g, ' ').trim();
+    if (name.length >= 3 && !seen.has(name.toLowerCase())) {
+      seen.add(name.toLowerCase());
+      n++;
+      add(new RegExp('(?<![\\w])' + _anonEsc(name).replace(/\\? /g, '\\s+') + '(?![\\w])', 'gi'), '[PATIENT' + n + ']', name);
+      name.split(/\s+/).forEach(t => {
+        const clean = t.replace(/^[^\w]+|[^\w]+$/g, '');
+        if (clean.length < 3 || /^\d+$/.test(clean) || ANON_SKIP.has(clean.toLowerCase()) || seen.has('t:' + clean.toLowerCase())) return;
+        seen.add('t:' + clean.toLowerCase());
+        add(new RegExp('(?<![\\w])' + _anonEsc(clean) + '(?![\\w])', 'gi'), '[NAME' + (++n) + ']', clean);
+      });
+    }
+    const mrn = String(p.mrn || '').trim();
+    if (mrn.length >= 4 && !seen.has('m:' + mrn)) {
+      seen.add('m:' + mrn);
+      add(new RegExp('(?<![\\w])' + _anonEsc(mrn) + '(?![\\w])', 'g'), '[MRN' + (++n) + ']', mrn);
+    }
+  });
+  return { map, rules, extra: 0 };
+}
+
+// Patterns that look like identifiers even when nobody typed them into a field
+const ANON_PATTERNS = [
+  ['ID',    /\b\d{6}\s*-\s*\d{2}\s*-\s*\d{4}\b|\b\d{12}\b/g],
+  ['PHONE', /(?<![\w])(?:\+?60|0)1\d[\s-]?\d{3,4}[\s-]?\d{4}\b/g],
+  ['EMAIL', /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g],
+  // Malaysian names: capitalised words around A/L, A/P, bin or binti ("Dx s/o appendicitis" and "A/P: plan" are left alone)
+  ['PERSON', /\b[A-Z][A-Za-z'.-]+(?:\s+[A-Z][A-Za-z'.-]+){0,3}\s+(?:A\/L|a\/l|A\/P|a\/p|Bin|BIN|bin|Binti|BINTI|binti)\s+[A-Z][A-Za-z'.-]+(?:\s+[A-Z][A-Za-z'.-]+){0,3}\b/g]
+];
+
+function anonText(text, st) {
+  if (typeof text !== 'string' || !text) return text;
+  let out = text;
+  ANON_PATTERNS.forEach(([kind, re]) => {
+    out = out.replace(re, m => {
+      for (const k in st.map) if (st.map[k] === m) return k;
+      const ph = '[' + kind + (++st.extra) + ']';
+      st.map[ph] = m;
+      return ph;
+    });
+  });
+  st.rules.forEach(([re, ph]) => { out = out.replace(re, ph); });
+  return out;
+}
+
+function anonRestore(text, st) {
+  if (!text || text.indexOf('[') < 0) return text;
+  return text.replace(/\[(?:PATIENT|NAME|MRN|ID|PHONE|EMAIL|PERSON)\d+\]/g, ph => (ph in st.map ? st.map[ph] : ph));
+}
+
+// Re-writes the stream so placeholders are restored even when the AI's reply
+// splits one across two chunks ("[PATI" + "ENT1]").
+function anonRestoreStream(body, st) {
+  const dec = new TextDecoder(), enc = new TextEncoder();
+  const phs = Object.keys(st.map);
+  let buf = '', pending = '', last = null;
+  const holdLen = s => {                         // trailing text that might still become a placeholder
+    const i = s.lastIndexOf('[');
+    if (i < 0 || s.indexOf(']', i) >= 0) return 0;
+    const tail = s.slice(i);
+    return /^\[[A-Z]{0,7}\d*$/.test(tail) ? tail.length : 0;
+  };
+  const emit = (ctrl, json, text) => {
+    const copy = JSON.parse(JSON.stringify(json));
+    copy.choices[0].delta = Object.assign({}, copy.choices[0].delta, { content: text });
+    ctrl.enqueue(enc.encode('data: ' + JSON.stringify(copy) + '\n\n'));
+  };
+  const flush = ctrl => { if (pending && last) { emit(ctrl, last, anonRestore(pending, st)); } pending = ''; };
+  return new ReadableStream({
+    async start(ctrl) {
+      const reader = body.getReader();
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          const lines = buf.split('\n'); buf = lines.pop();
+          for (const line of lines) {
+            if (!line.startsWith('data: ')) { ctrl.enqueue(enc.encode(line + '\n')); continue; }
+            const payload = line.slice(6).trim();
+            if (payload === '[DONE]') { flush(ctrl); ctrl.enqueue(enc.encode('data: [DONE]\n\n')); continue; }
+            let json; try { json = JSON.parse(payload); } catch (e) { continue; }
+            const ch = json.choices && json.choices[0];
+            const piece = ch && ch.delta && typeof ch.delta.content === 'string' ? ch.delta.content : null;
+            if (piece === null && !(ch && ch.finish_reason)) { ctrl.enqueue(enc.encode('data: ' + payload + '\n\n')); continue; }
+            last = json;
+            const all = pending + (piece || '');
+            const hold = ch.finish_reason ? 0 : holdLen(all);
+            const ready = all.slice(0, all.length - hold);
+            pending = all.slice(all.length - hold);
+            if (ready || ch.finish_reason) emit(ctrl, json, anonRestore(ready, st));
+          }
+        }
+        flush(ctrl);
+      } catch (e) { ctrl.error(e); return; }
+      ctrl.close();
+    }
+  });
+}
+
+function anonInstall() {
+  if (window.fetch && window.fetch.__anon) return;
+  const real = window.fetch;
+  const wrapped = async function(input, init) {
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    if (!url.includes(ANON_URL) || !init || typeof init.body !== 'string' || !ANON_ON()) return real.call(this, input, init);
+    let req; try { req = JSON.parse(init.body); } catch (e) { return real.call(this, input, init); }
+    if (!Array.isArray(req.messages)) return real.call(this, input, init);
+
+    const hasImage = req.messages.some(m => Array.isArray(m.content) && m.content.some(c => c && c.type === 'image_url'));
+    if (hasImage && !window.confirm('Anonymise is on, but this request includes an image (for example a note or scan). Images can show names and numbers and cannot be anonymised.\n\nSend the image to the AI anyway?')) {
+      throw new Error('Cancelled: image not sent because Anonymise before AI is on.');
+    }
+    const st = anonBuild();
+    req.messages = req.messages.map(m => {
+      if (typeof m.content === 'string') return Object.assign({}, m, { content: anonText(m.content, st) });
+      if (Array.isArray(m.content)) return Object.assign({}, m, { content: m.content.map(c => c && c.type === 'text' ? Object.assign({}, c, { text: anonText(c.text, st) }) : c) });
+      return m;
+    });
+    const resp = await real.call(this, input, Object.assign({}, init, { body: JSON.stringify(req) }));
+    const ct = resp.headers.get('content-type') || '';
+    const headers = new Headers(resp.headers); headers.delete('content-length');
+    if (ct.includes('text/event-stream') && resp.body) {
+      return new Response(anonRestoreStream(resp.body, st), { status: resp.status, statusText: resp.statusText, headers });
+    }
+    const raw = await resp.text();
+    let text = raw;
+    try {
+      const j = JSON.parse(raw);
+      const walk = v => typeof v === 'string' ? anonRestore(v, st) : Array.isArray(v) ? v.map(walk) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x)])) : v;
+      text = JSON.stringify(walk(j));
+    } catch (e) {}
+    return new Response(text, { status: resp.status, statusText: resp.statusText, headers });
+  };
+  wrapped.__anon = true;
+  window.fetch = wrapped;
+}
+anonInstall();
+
+function anonRefresh() {
+  const on = ANON_ON();
+  const t = document.getElementById('stAnonToggle');
+  if (t) { t.classList.toggle('on', on); t.setAttribute('aria-checked', String(on)); }
+  const sub = document.getElementById('piSub');
+  if (sub) sub.textContent = on ? '🛡 Anonymised before AI · All fields optional' : 'Fill in what you have · All fields optional';
+}
+function toggleAnon() {
+  if (!S.currentUser) return;
+  localStorage.setItem(ukey('anonymise'), ANON_ON() ? '0' : '1');
+  anonRefresh();
+}
+
+// ─── BACKUP / RESTORE ───────────────────────────────
+// One encrypted file (AES-GCM, key from a passphrase via PBKDF2). The file
+// holds the account, History, notes, settings and the saved API key, so it is
+// never written unencrypted.
+const BK_KEYS = ['clinic_custom_prompt','custom_prompt','dark_mode','learning_daygroup_labels','learning_notepad_draft','livefill_on','manual_teaching_points','memo_custom_prompt','or_key','or_model','rail_collapsed','review_reminders','sb_pinned','sessions','anonymise'];
+const BK_ITER = 250000;
+const _bkB64 = bytes => { let s = ''; bytes.forEach(b => s += String.fromCharCode(b)); return btoa(s); };
+const _bkUnB64 = b64 => Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+
+async function _bkKey(pass, salt, iter) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name:'PBKDF2', salt, iterations: iter, hash:'SHA-256' }, base, { name:'AES-GCM', length:256 }, false, ['encrypt','decrypt']);
+}
+
+async function bkBuild(pass) {
+  const user = S.currentUser;
+  const users = getUsers();
+  if (!user || !users[user]) throw new Error('No account is signed in.');
+  const data = {};
+  BK_KEYS.forEach(k => { const v = localStorage.getItem('sai_u_' + user + '_' + k); if (v !== null) data[k] = v; });
+  const payload = JSON.stringify({ app:'synapse-ai', version:1, savedAt:new Date().toISOString(), user, account: users[user], data });
+  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await _bkKey(pass, salt, BK_ITER);
+  const cipher = new Uint8Array(await crypto.subtle.encrypt({ name:'AES-GCM', iv }, key, new TextEncoder().encode(payload)));
+  return JSON.stringify({ synapseBackup:1, kdf:'PBKDF2-SHA256', iter:BK_ITER, salt:_bkB64(salt), iv:_bkB64(iv), data:_bkB64(cipher) });
+}
+
+async function bkReadFile(text, pass) {
+  let env; try { env = JSON.parse(text); } catch (e) { throw new Error('That is not a Synapse backup file.'); }
+  if (!env || env.synapseBackup !== 1 || !env.salt || !env.iv || !env.data) throw new Error('That is not a Synapse backup file.');
+  let plain;
+  try {
+    const key = await _bkKey(pass, _bkUnB64(env.salt), Math.min(Number(env.iter) || BK_ITER, 1000000));
+    plain = await crypto.subtle.decrypt({ name:'AES-GCM', iv:_bkUnB64(env.iv) }, key, _bkUnB64(env.data));
+  } catch (e) { throw new Error('Wrong passphrase, or the file is damaged.'); }
+  const b = JSON.parse(new TextDecoder().decode(plain));
+  if (b.app !== 'synapse-ai' || !b.user || !b.account || !b.account.passwordHash) throw new Error('That is not a Synapse backup file.');
+  return b;
+}
+
+// Replaces the named account's data on this computer with the backup's
+function bkApply(b) {
+  const users = getUsers();
+  users[b.user] = b.account;
+  saveUsers(users);
+  BK_KEYS.forEach(k => localStorage.removeItem('sai_u_' + b.user + '_' + k));
+  Object.entries(b.data || {}).forEach(([k, v]) => { if (BK_KEYS.includes(k) && typeof v === 'string') localStorage.setItem('sai_u_' + b.user + '_' + k, v); });
+}
+
+let _bkMode = 'export';
+function bkOpen(mode) {
+  _bkMode = mode;
+  if (mode === 'export' && !S.currentUser) return;
+  document.getElementById('bkTitle').textContent = mode === 'export' ? 'Export backup' : 'Restore backup';
+  document.getElementById('bkDesc').textContent = mode === 'export'
+    ? 'Choose a passphrase to lock the file. You will need it to restore. It cannot be recovered if you forget it.'
+    : 'Choose your backup file and enter its passphrase. The account in the file replaces the same account on this computer, then you sign in with that account\'s own password.';
+  document.getElementById('bkFileWrap').style.display = mode === 'import' ? '' : 'none';
+  document.getElementById('bkConfirmWrap').style.display = mode === 'export' ? '' : 'none';
+  ['bkPass','bkPass2','bkFile'].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+  const st = document.getElementById('bkStatus'); st.textContent = ''; st.className = 'notepad-status';
+  document.getElementById('bkGo').textContent = mode === 'export' ? 'Download backup' : 'Restore';
+  document.getElementById('bkGo').disabled = false;
+  closeSettings();
+  openModal('bkModal');
+}
+
+async function bkGo() {
+  const st = document.getElementById('bkStatus'), btn = document.getElementById('bkGo');
+  const fail = m => { st.className = 'notepad-status err'; st.textContent = m; btn.disabled = false; };
+  const pass = document.getElementById('bkPass').value;
+  if (pass.length < 8) return fail('Use a passphrase of at least 8 characters.');
+  btn.disabled = true; st.className = 'notepad-status'; st.textContent = 'Working…';
+  try {
+    if (_bkMode === 'export') {
+      if (pass !== document.getElementById('bkPass2').value) return fail('The two passphrases do not match.');
+      saveCurrentSession();
+      const file = await bkBuild(pass);
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([file], { type:'application/json' }));
+      a.download = 'synapse-backup-' + S.currentUser + '-' + new Date().toISOString().slice(0, 10) + '.synapse';
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+      st.className = 'notepad-status ok'; st.textContent = 'Backup downloaded. Keep the file and the passphrase safe.';
+      setTimeout(() => closeModal('bkModal'), 1800);
+    } else {
+      const f = document.getElementById('bkFile').files[0];
+      if (!f) return fail('Choose a backup file first.');
+      const b = await bkReadFile(await f.text(), pass);
+      const exists = !!getUsers()[b.user];
+      if (exists && !window.confirm('This replaces the account "' + b.user + '" on this computer (its history and settings) with the backup. Continue?')) return fail('Cancelled. Nothing was changed.');
+      if (S.currentUser === b.user) saveCurrentSession();
+      bkApply(b);
+      st.className = 'notepad-status ok';
+      if (S.currentUser === b.user) { st.textContent = 'Restored. Reloading…'; setTimeout(() => location.reload(), 900); }
+      else {
+        st.textContent = 'Account "' + b.user + '" restored. Sign in with its password.'; btn.disabled = false;
+        const lu = document.getElementById('loginUser'); if (lu) lu.value = b.user;
+        setTimeout(() => closeModal('bkModal'), 2200);
+      }
+    }
+  } catch (e) { fail(e.message || 'Something went wrong.'); }
+}
 // ─── CLEAR PATIENT ─────────────────────────────────
 function clearPatient() {
   document.querySelectorAll('#patientForm input, #patientForm textarea, #patientForm select').forEach(el => {
@@ -17319,6 +17644,7 @@ function startNewSession() {
   try{var _ss=JSON.parse(sessionStorage.getItem('sai_session')||'{}');_ss.sessionId=S.sessionId;sessionStorage.setItem('sai_session',JSON.stringify(_ss));}catch(e){}
   S.chat = [];
   S.liveKey = null; S.liveApplied = {};
+  caResetTools(); // Follow-Up Prep, Consult Summary and MEMO belong to one patient only
 
   // Reset chat UI
   document.getElementById('chatMessages').innerHTML = `
@@ -17481,6 +17807,7 @@ function loadSession(sessionId) {
     S.imagingAttachments = {};
     if (S.patientInfoImages.length) clearPatientInfoImage();
     if (S.attachments.length) clearAttachment();
+    _caResetMemo();
   }
 
   // Restore patient form
@@ -25607,6 +25934,13 @@ function caResetTools() {
   const sumOut = document.getElementById('caSummaryOutput'); if (sumOut) sumOut.innerHTML = '<div class="ca-output-empty">Add case details and your question, then click <strong>Generate Summary</strong>.</div>';
   ['caPrepCopyBtn','caSummaryCopyBtn'].forEach(id => { const el = document.getElementById(id); if (el) el.style.display = 'none'; });
   _caPrepRawText = ''; _caSummaryRawText = '';
+  _caResetMemo();
+}
+function _caResetMemo() {
+  const memoIn = document.getElementById('caMemoInput'); if (memoIn) memoIn.value = '';
+  const memoOut = document.getElementById('caMemoOutput'); if (memoOut) memoOut.innerHTML = '<div class="ca-output-empty">Describe the MEMO you need, then click <strong>Generate MEMO</strong>.</div>';
+  const memoCopy = document.getElementById('caMemoCopyBtn'); if (memoCopy) memoCopy.style.display = 'none';
+  _caMemoRawText = '';
 }
 
 </script>
