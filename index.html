@@ -7757,7 +7757,7 @@ function revealAnswerTop(el) {
     const box = page ? { top: 0, bottom: window.innerHeight } : sc.getBoundingClientRect();
     const rect = anchor.getBoundingClientRect(), top = rect.top;
     // Leave it if its top is in view and either all of it fits or it already starts near the top
-    if (top >= box.top && top < box.bottom - 60 && (rect.bottom <= box.bottom || top - box.top < 40)) return;
+    if (top >= box.top && top < box.bottom - 60 && (el.getBoundingClientRect().bottom <= box.bottom || top - box.top < 40)) return;
     sc.scrollBy({ top: top - box.top - 14, behavior: 'smooth' });
   })));
 }
